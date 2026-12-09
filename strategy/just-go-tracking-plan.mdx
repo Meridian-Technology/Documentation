@@ -1,0 +1,276 @@
+---
+title: "Just Go — Tracking plan"
+description: "Renames, merges and removes Just Go's analytics events before PostHog reaches production: one naming convention, one event per user moment, a typed event catalog, and a one-time conversion of stored events to the new format."
+---
+
+## Why now
+
+Just Go Prod in PostHog has stored no events yet, so every name can change without splitting history there. The app currently has about 80 Just Go event names in four styles (`pivot_*`, `justgo_*`, bare names like `login_completed`, and mixed tense such as `_open` beside `_completed`). Property keys mix camelCase and snake_case. Several user moments send two or three events, and seven event names can never fire.
+
+The `pivot_` prefix goes. It separated Just Go from Meridian campus events, and the two no longer share an analytics system: the PostHog project tells you the app.
+
+This plan follows on from `relay/plans/justgo-posthog-mobile.mdx`, which kept names unchanged on purpose. The living contract stays `Meridian-Mobile/JUSTGO_ANALYTICS.md`; it is rewritten to this plan when the code lands.
+
+## Naming rules
+
+These follow PostHog's product analytics naming guidance.
+
+- **Event names** are `category:object_action`, lowercase snake_case. Example: `onboarding:step_view`.
+- **Verbs** come from a fixed list, present tense: `view`, `open`, `click`, `start`, `submit`, `complete`, `back`, `fail`, `search`, `select`, `join`, `add`, `send`, `share`, `copy`, `accept`, `confirm`, `redeem`, `pass`, `respond`, `check`, `match`, `assign`, `update`, `change`, `dwell`, `receive`, `import`, `navigate`, `delete`, `log_out`. A failure is the same action with `_fail` (`city:join_fail`). One exception: `deck:card_interested`, because "interested" is the product's own word and matches `user_intent: interested`. `system:` events name the condition instead (`system:api_error`).
+- **Categories**: `account`, `auth`, `onboarding`, `interests`, `permission`, `city`, `deck`, `event` (a listing someone can go to), `explore`, `ritual`, `crew`, `friend`, `contacts`, `invite`, `referral`, `app_clip`, `notification`, `system`. The app's copy says "crew" far more than "circle", so circle events use `crew`.
+- **Property keys** are snake_case. **Text property values** come from a fixed list and are snake_case too, so journey steps become `what_is`, `thats_the_week`, `the_one`, `name_it`, `welcome_back`, `make_it_stick`.
+- **No display text as a value.** `friend:request_send` sends a `reason` key (`in_contacts`, `mutual`, `cohort`), not the label shown on screen.
+- **`surface`** says where an action happened when the same action exists in several places (`onboarding_journey`, `onboarding_classic`, `city_picker`, `friends_tab`, `deck`, `explore`, `detail` and so on). It replaces telling flows apart by whether `onboarding_variant` happens to be present.
+- **One event per user moment.** When a tap already sends a flow event (`onboarding:step_complete`), it doesn't also send a step-specific twin. A domain outcome that the backend counts (`interests:update`, `event:calendar_add`) is the one allowed second event.
+- **`system:`** events are diagnostics, not product behaviour. Leave them out of product dashboards.
+
+## What happens to data already collected
+
+| Store | What's there | What this plan does |
+| --- | --- | --- |
+| PostHog, Just Go Prod | Nothing. No events, no `justgo-onboarding-variant` flag (checked 2026-12-09). | Nothing to migrate. Ship the new names in the same release that first turns PostHog on in production. |
+| PostHog, Just Go Dev | One test session from 2026-12-09. | Leave it. |
+| `/v1/events` → `analytics_events` in each city database | Every event every app version has sent, under today's names. Pre-growth beta and testing data, so useful but not essential. The collection has no TTL and the ingest route has no name allow-list. | **Converted once to the new format**, keeping each row's old name in `legacy_event`. From then on, the city databases are the historical archive. |
+
+**No import into PostHog.** PostHog accepts historical events (batch API with `historical_migration: true`), but:
+- it has no way to delete selected events, so beta and test activity would stay in the baseline for good;
+- stored rows identify people by city account ID and the app's own anonymous ID, while PostHog uses the global account ID and its own device ID, so imported people would be separate persons and new-user and retention numbers would be wrong;
+- pre-growth numbers aren't the baseline a growth push should be measured against.
+
+PostHog starts clean when the release ships. Historical questions go to the city databases and the existing admin dashboards, which read the converted rows under the same names as new data.
+
+## Rollout order
+
+1. **Backend first.** One converter turns an old-format event into the new format. Ingest runs it on every incoming event, readers switch to the new names, and a one-time migration runs the same converter over stored rows.
+2. **Mobile.** The typed catalog, renames, merges, removals and bug fixes, in one release.
+3. **PostHog setup** before that release goes to production.
+4. **Watch `legacy_event`** on new rows after release. It is set whenever ingest converted an old-format event, so it should fall as people update.
+
+## 1. Backend (Meridian)
+
+### The converter
+
+Add `backend/utilities/justGoAnalyticsEvents.js` with one pure function: an old-format event in, the new-format event out, or the event unchanged when it has no new form. It uses the event map below.
+
+- **Renames** set the new name and keep the old one in `legacy_event`.
+- **Splits** choose the new name from a property. `pivot_ritual_funnel` becomes one of the five `ritual:` events by `step`. `pivot_invite_deep_link_open` becomes `invite:link_open` when it has `linkKind`, otherwise `referral:link_open`. `pivot_journey_permission` becomes `permission:respond`, with `tile: knock` read as `notifications` and `result: on` and `off` read as `granted` and `denied`.
+- **Merges into an event that fired at the same moment** are left unchanged, because the event they merge into is already stored. Converting them would count the moment twice. That covers `pivot_journey_circle`, `pivot_crew_judgement_confirm`, `pivot_explore_entry`, `pivot_contacts_match_submit` and the removed duplicates (`pivot_explore_row_tap`, `pivot_contacts_permission`, `pivot_contacts_onboarding_*`, and `login_completed` and `signup_completed` from Just Go).
+- **Shared names** (`logout`, `account_deleted`, `api_error`) convert only when `app` is `justgo`.
+- **Property keys** become snake_case, and the onboarding `step` values become snake_case. `tenantKey` stays: it is how the client and the backend route an event to a city.
+- **Idempotent.** An event already in the new format, or with `legacy_event` set, passes through untouched.
+
+### Ingest
+
+`POST /v1/events` runs the converter on every event before storing it. Installs on older versions keep sending `pivot_*` names until they update, and they are stored in the new format like everyone else. Nothing reads old names after this.
+
+### Readers
+
+This builds on the PostHog work, which must be merged first: Meridian PR #608 ("Pivot admin panels from domain data") and Mobile PR #7 ("Just Go analytics on PostHog"). After #608, the acquisition funnel and "interests saved" no longer read events, and the journey funnel's names live in one file. The remaining readers switch to the new names:
+
+| File (after #608) | Reads today | Change |
+| --- | --- | --- |
+| `backend/utilities/pivotJourneyAnalyticsEvents.js` | Journey funnel and event-count names: `pivot_card_view`, `pivot_card_pass`, `pivot_card_interested`, `pivot_external_open`, `pivot_confirm_registered`, `pivot_feedback_submit`, `pivot_calendar_add`, `pivot_invite_share`, `pivot_invite_copy` | New names. |
+| `backend/services/pivotTenantJourneyService.js` | `properties.batchWeek` | `batch_week`. |
+| `backend/services/pivotWeeklySnapshotService.js` | `pivot_calendar_add`, `pivot_invite_share`, `pivot_invite_copy` | New names. |
+| `backend/services/pivotCrewMetricsService.js` | `pivot_cross_crew_surface_view`, `pivot_cross_crew_surface_click`; `properties.batchWeek` | New names; `batch_week`. **Drop the click count.** The badge can't be tapped (cross-crew overlap is "surface only" in the crew social plan), so `_click` was never sent and the count has always been 0. The badge's effect is measured with `cross_crew_overlap` instead (see the event map). |
+
+Events-Backend's platform dashboard counts `api_error` across mobile platforms. Converted Just Go rows become `system:api_error`, so that panel stops counting Just Go API errors. That's intended: Just Go's errors are read in PostHog, and the campus app's still count there.
+
+### The one-time migration
+
+A migration script runs the converter over `analytics_events` in every city database.
+
+- **Order.** It runs after the ingest change is live, so no old-format event arrives after its pass.
+- **Backup.** It exports each city's collection before writing.
+- **Staging first.** It runs against staging (refreshed with `copyProductionToStaging`) first, and reports counts per old and new name.
+- **Re-runnable.** It is safe to stop and run again, because converted rows pass through untouched.
+- **Approval.** It writes to production data, so it runs in production only with the owner's explicit go-ahead.
+
+Tests: converter cases for every rename, split and left-alone event; ingest stores the converted form; each reader counts converted rows; the migration is a no-op on a second run.
+
+## 2. Mobile (Meridian-Mobile)
+
+### Typed catalog
+
+Add `src/services/analytics/justGoEvents.ts`: one type mapping every event name to its property types, and one `track()` that only accepts catalog names with matching properties. A misspelled name or a wrong value then fails `tsc`. The `trackPivot*` helpers collapse into `track()` calls, which removes most of the remaining `pivot`-named analytics code.
+
+- An ESLint rule blocks `analytics.track` and `posthog.capture` outside `src/services/analytics` for Just Go code.
+- Add a line to `Meridian-Mobile/AGENTS.md`: new Just Go events go in the catalog first, following these rules.
+- Campus events and the five lifecycle events are untouched (see "Not changing").
+
+The same new names go to `/v1/events` and PostHog. At the PostHog boundary only, the wrapper's `tenantKey` becomes the `tenant_key` super property. `/v1/events` keeps the `tenantKey` key because the client routes each batch to a city by it and the backend's tenant migration reads it. Call sites that pass a city stop sending their own `tenantKey`; the wrapper still routes by the selected city.
+
+### Event map
+
+**Merged** means several current events become one. **Removed** means the moment is already recorded by another event. **Delete** means the code can never fire.
+
+#### Account and auth
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_auth_attempt` | `auth:start` | `method`, `mode`, `surface`. |
+| `pivot_auth_failed` | `auth:fail` | Always send `stage`; the classic email failures send none today. |
+| `pivot_auth_mfa_attempt` | `auth:mfa_submit` | |
+| `pivot_auth_mfa_failed` | `auth:mfa_fail` | |
+| `pivot_auth_completed` | `auth:complete` | Always send `mode`; the classic Google and Apple calls send none today. |
+| `login_completed` (Just Go) | Removed | Fires on the same path just before `auth:complete`. Campus keeps it. |
+| `signup_completed` (Just Go) | Removed | Same, for `mode: register`. Campus keeps it. |
+| `logout` (Just Go) | `account:log_out` | |
+| `account_deleted` (Just Go) | `account:delete` | |
+
+`login_completed`, `signup_completed`, `logout` and `account_deleted` are sent from shared code (`AuthContext`, settings). In a Just Go build the wrapper drops the first two and maps the last two. The campus build is unchanged.
+
+#### Onboarding
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_onboarding_variant_assigned` | `onboarding:variant_assign` | Also `$set_once` the person property `onboarding_variant`, so any event can be split by variant. |
+| `pivot_onboarding_step_view` | `onboarding:step_view` | `step` (snake_case values), `step_index`, `onboarding_variant`, `returning`, `problem_variant`. |
+| `pivot_onboarding_step_completed` | `onboarding:step_complete` | Adds `skipped` where a step can be skipped. The circle step adds `crew_path`, `added_count`, `invites_opened`. |
+| `pivot_onboarding_step_back` | `onboarding:step_back` | |
+| `pivot_onboarding_completed` | `onboarding:complete` | `at_step`. |
+| `pivot_onboarding_existing_account`, `pivot_onboarding_new_account_from_sign_in` | `onboarding:account_check` (merged) | `result`: `existing` or `new`; `from`: `cover` or `name_it`. |
+| `pivot_journey_circle` | Merged into `onboarding:step_complete` (step `circle`) | Fired on the same tap. |
+| `pivot_journey_permission` | `permission:respond` | See Permissions. |
+| `pivot_calendar_onboarding_completed` | Merged into `permission:respond` | Step progress is already `onboarding:step_complete`. |
+| `pivot_interests_onboarding_completed` | `interests:update` (`surface: onboarding_classic`) | `interest_count`, `skipped`. Backend counts it as "interests saved". |
+| `pivot_interests_updated` | `interests:update` (`surface: profile`) | Same backend metric. |
+| `pivot_contacts_onboarding_denied` | Merged into `permission:respond` | |
+| `pivot_contacts_onboarding_scan` | Removed | `contacts:match` records the same counts. |
+| `pivot_contacts_onboarding_add_friend` | `friend:request_send` (`surface: onboarding_classic`) | |
+| `pivot_contacts_onboarding_add_crew` | `crew:member_add` (`surface: onboarding_classic`) | |
+| `pivot_contacts_onboarding_open_settings` | `permission:settings_open` | |
+| `pivot_contacts_onboarding_continue`, `_skip` | Removed | `onboarding:step_complete` with `skipped`. |
+| `pivot_crew_onboarding_skip`, `_created`, `_share`, `_continue` | Delete | `PivotCrewStep` is never rendered. |
+
+#### Permissions
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_journey_permission`, `pivot_calendar_onboarding_completed`, `pivot_contacts_onboarding_denied` | `permission:respond` | `permission`: `notifications`, `calendar` or `contacts` (the journey's `knock` tile is `notifications`); `result`: `granted`, `denied`, `blocked` or `failed`; `surface`. Sent only when the person answers. |
+| `pivot_contacts_permission` | Removed | Fires on every contacts match attempt, including silent checks when permission was already given, so it isn't a decision. |
+| `pivot_notification_preprompt_view`, `_result` | Delete | `PivotDropReminderCard` is never rendered. |
+
+#### City
+
+All carry `surface`: `onboarding_journey` or `city_picker`.
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_city_search_results` | `city:search` | `query_length`, `result_count`. |
+| `pivot_city_selected` | `city:select` | Always send `tenant_key`; the journey's unavailable-city call sends none today. |
+| `pivot_city_entry_completed` | `city:join` | `has_referral_code` from both screens. |
+| `pivot_city_entry_failed` | `city:join_fail` | |
+| `pivot_city_waitlist_joined` | `city:waitlist_join` | `city_id`. |
+| `pivot_city_waitlist_failed` | `city:waitlist_join_fail` | |
+
+#### Deck, event detail and Explore
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_card_view` | `deck:card_view` | Backend reads it. `event_id`, `batch_week`, `cohort_id`. |
+| `pivot_card_pass` | `deck:card_pass` | Backend reads it. |
+| `pivot_card_interested` | `deck:card_interested` | Backend reads it. |
+| `pivot_external_open` | `event:ticket_open` | Backend reads it. Adds `cross_crew_overlap`. |
+| `pivot_confirm_registered` | `event:registration_confirm` | Backend reads it. Adds `cross_crew_overlap`. |
+| `pivot_feedback_submit` | `event:feedback_submit` | Backend reads it. |
+| `pivot_event_share` | `event:share` | |
+| `pivot_calendar_add` | `event:calendar_add` | Backend reads it. Adds `cross_crew_overlap`. Also send it when the journey's calendar tile adds "the one"; that path skips it today, so journey calendar adds are undercounted. |
+| `pivot_detail_open` | `event:detail_open` | `surface`, `retrieval`, `rank_in_feed`. |
+| `pivot_dwell`, `pivot_detail_dwell` | `event:dwell` (merged) | Detail dwell already sends `surface: detail`. |
+| `pivot_explore_open`, `pivot_explore_entry` | `explore:open` (merged) | `entry` (`tab`, `deck_done`, `week_header`, `recap`, `profile`, `deep_link`). Fire once per focus; today it re-fires when the route param clears and on filter changes. |
+| `pivot_explore_filter` | `explore:filter_change` | Flatten `filters` into `filter_tags`, `filter_night`, `filter_friends_only`, `filter_exclude_passed`, `query_length`, `sort`. |
+| `pivot_explore_row_impression` | `explore:row_view` | |
+| `pivot_explore_row_tap` | Removed | The same tap sends `event:detail_open` with `surface: explore` and `rank_in_feed`. |
+
+`cross_crew_overlap` is `true` when the cross-crew badge was showing for that event (on event detail or the recap hero), otherwise `false`. Comparing ticket opens, registrations and calendar adds with and without it measures whether seeing another crew going makes people go. The badge can't be tapped, so there is no click event.
+
+Update the admin hint `kpiMedianCardsHint: 'pivot_card_view'` in `src/pivot/copy/pivotCopy.ts`.
+
+#### Weekly ritual and crews
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_ritual_funnel` (step `dashboard`) | `ritual:dashboard_view` | One event per moment, not a generic "funnel" event with a `step` property. |
+| `pivot_ritual_funnel` (step `deck_complete`) | `ritual:deck_complete` | |
+| `pivot_ritual_funnel` (step `decide_open`) | `ritual:decide_open` | |
+| `pivot_ritual_funnel` (step `decide_complete`) | `ritual:decide_complete` | `complete_reason`: `confirm` or `lock`. Adds `event_id` for the crew's pick. |
+| `pivot_ritual_funnel` (step `recap`) | `ritual:recap_view` | |
+| `pivot_crew_judgement_confirm` | Merged into `ritual:decide_complete` | Sent on the line before it, for the same submit. |
+| `pivot_crew_judgement_swap` | Delete | No callers. |
+| `pivot_cross_crew_surface_view` | `crew:overlap_badge_view` | Backend reads it. No click event; see `cross_crew_overlap` above. |
+| `pivot_circle_intro_view` | `crew:intro_view` | |
+| `pivot_circle_intro_try` | `crew:intro_click` | |
+
+The ritual events stay deduplicated once per week and step (per crew for the decide steps).
+
+#### Friends, contacts, invites and referrals
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `pivot_friends_tab_view` | `friend:tab_view` | |
+| `pivot_friends_tab_add` | `friend:request_send` (`surface: friends_tab`) | `reason` key instead of the display label. |
+| `pivot_friend_request_accept` | `friend:request_accept` | |
+| `pivot_contacts_match_submit`, `pivot_contacts_match_result` | `contacts:match` (merged) | Sent when the match returns: `submitted_hash_count`, `matched_hash_count`, `suggested_user_count`, `surface`. A failed match sends `contacts:match_fail`. |
+| `pivot_invite_share` | `invite:share` | Backend reads it. |
+| `pivot_invite_copy` | `invite:link_copy` | Backend reads it. |
+| `pivot_invite_deep_link_open` (personal `/invite/` link) | `invite:link_open` | Today one name covers two different links. |
+| `pivot_invite_deep_link_open` (legacy cohort code) | `referral:link_open` | |
+| `pivot_invite_accepted` | `invite:accept` | |
+| `pivot_referral_redeemed` | `referral:redeem` | |
+| `pivot_invite_pass_open` | `invite:pass_view` | |
+
+#### App Clip, notifications and diagnostics
+
+| Current | New | Notes |
+| --- | --- | --- |
+| `justgo_clip_handoff_boot` | `app_clip:handoff_receive` | Drop its own `tenant_key`; the super property already has it. |
+| `justgo_clip_handoff_imported` | `app_clip:handoff_import` | |
+| `pivot_notification_opened` | `notification:open` | |
+| `pivot_notification_received_foreground` | `notification:receive` | `app_state: foreground`. |
+| `pivot_notification_navigation_dispatched`, `_failed` | `notification:navigate` (merged) | `result`: `dispatched` or `failed`. |
+| `api_error` (Just Go) | `system:api_error` | Replace IDs in `endpoint` with `:id`, so each object isn't its own value. |
+| `pivot_copy_pack_fallback` | `system:copy_pack_fallback` | |
+| `pivot_crew_config_fallback` | `system:crew_config_fallback` | |
+
+About 80 Just Go names become 64.
+
+### Not changing
+
+- **Lifecycle plumbing**: `app_open`, `first_app_open`, `session_start`, `app_foreground`, `screen_view`. These go to `/v1/events` only; PostHog records its own lifecycle events and `$screen`.
+- **Campus-only events** (`signup_started`, `onboarding_completed`, `search_performed`, `room_*`, `event_viewed`, `event_register` and so on). They never reach PostHog.
+- **A Meridian campus install switched into the Just Go experience** sends the new Just Go names to `/v1/events` with `app=meridian`, as it sends the old ones today.
+
+### Bugs fixed in the same release
+
+- **`welcome_back` step view fires three times** within 40 ms on the resume-after-sign-in path (`PivotJourneyScreen.tsx`).
+- **`onboarding:account_check` is skipped on the resume path.** When the journey reopens signed in (`PivotJourneyScreen.tsx:343`), it sets `returning` without sending the event. Send it there too.
+- **`explore:open` re-fires** on param clear and filter changes (above).
+- **Missing properties**: `auth:complete` without `mode`, `auth:fail` without `stage`, `city:select` without `tenant_key` (above).
+- **Journey calendar adds** don't send `event:calendar_add` (above).
+
+### Tests and docs
+
+- Update the ten test files that assert event names (listed in the inventory: `analytics.test.ts`, `NotificationAnalytics.test.tsx`, `PivotOnboardingAnalytics.test.tsx`, `pivotOnboardingVariant.test.ts`, `usePivotCopyPack.test.ts`, `pivotCopyAnalytics.test.ts`, `pivotCrewAnalytics.test.ts`, `pivotExploreAnalytics.test.ts`, `pivotRitualAnalytics.test.ts`, `pivotContactMatch.test.ts`).
+- Add a test that each catalog entry is valid `category:object_action` with a listed verb.
+- Rewrite `JUSTGO_ANALYTICS.md`'s event tables to the catalog. Drop `note` from the journey steps; a first run ends at `circle`.
+
+## 3. PostHog setup before the release
+
+- **Upgrade `posthog-react-native` to 5.x** in its own PR first. 5.0 sends `Application Opened` with `from_background: true` instead of `Application Became Active`, so Prod history starts on the 5.x names.
+- **Create `justgo-onboarding-variant` in Just Go Prod** as an experiment with variants `journey` and `classic`, goal `onboarding:complete`. Without it every install falls back to the server's answer.
+- **Internal users.** TestFlight builds report to Prod, and the "Internal / Test users" filter matches an `@meridian.study` email or `$internal_or_test_user = true`. The app sets no person properties, so neither ever matches. Set `$internal_or_test_user: true` for staff accounts at identify time, from a flag on the user record, not from the email.
+- **Person properties** (`$set_once`, none of them PII): `onboarding_variant`, `first_tenant_key`, `signup_method`.
+- **Starter dashboard.** Replace the web template's pageview tiles in Prod with the onboarding funnels (new users and returning accounts), city join, deck decisions and retention from `onboarding:complete`.
+
+## Decided (2026-12-09)
+
+1. **No cross-crew click event.** The badge is display-only by design. Drop the click count from `pivotCrewMetricsService.js` and measure the badge with `cross_crew_overlap`.
+2. **Stored rows are converted once** to the new format, with `legacy_event` kept, by the same converter ingest uses.
+3. **No PostHog import.** PostHog starts clean at release; the city databases are the historical archive.
+
+## Later
+
+Once the minimum supported app version (enforced through `426 APP_UPGRADE_REQUIRED`) includes this release, old names stop arriving and the converter only ever passes events through. It can stay, since it costs nothing, or be removed.
+
+Renaming `pivot`-named code (files, helpers, routes, screen names) is outside this plan, apart from analytics helpers the catalog replaces.
