@@ -61,7 +61,7 @@ Add `backend/utilities/justGoAnalyticsEvents.js` with one pure function: an old-
 
 ### Ingest
 
-`POST /v1/events` runs the converter on every event before storing it. Installs on older versions keep sending `pivot_*` names until they update, and they are stored in the new format like everyone else. Nothing reads old names after this.
+`POST /v1/events` in Events-Backend's `routes/analyticsRoutes.js` runs the converter on every event before storing it, loading it from Meridian with `backend.require('utilities/justGoAnalyticsEvents')`. The owner bumps the Events-Backend pin in Meridian's `private-deps.json` after that change merges. Installs on older versions keep sending `pivot_*` names until they update, and they are stored in the new format like everyone else. Nothing reads old names after this.
 
 ### Readers
 
@@ -259,7 +259,7 @@ About 80 Just Go names become 64.
 
 - **Upgrade `posthog-react-native` to 5.x** in its own PR first. 5.0 sends `Application Opened` with `from_background: true` instead of `Application Became Active`, so Prod history starts on the 5.x names.
 - **Create `justgo-onboarding-variant` in Just Go Prod** as an experiment with variants `journey` and `classic`, goal `onboarding:complete`. Without it every install falls back to the server's answer.
-- **Internal users.** TestFlight builds report to Prod, and the "Internal / Test users" filter matches an `@meridian.study` email or `$internal_or_test_user = true`. The app sets no person properties, so neither ever matches. Set `$internal_or_test_user: true` for staff accounts at identify time, from a flag on the user record, not from the email.
+- **Internal users.** TestFlight builds report to Prod, and the "Internal / Test users" filter matches an `@meridian.study` email or `$internal_or_test_user = true`. The app sets no person properties, so neither ever matches. Set `$internal_or_test_user: true` for staff accounts at identify time, from the user record, not from the email. Staff means platform staff: `platformRoles` includes `platform_admin` or `root`, the app's `isPlatformAdmin` check. A city's own `admin` role doesn't count.
 - **Person properties** (`$set_once`, none of them PII): `onboarding_variant`, `first_tenant_key`, `signup_method`.
 - **Starter dashboard.** Replace the web template's pageview tiles in Prod with the onboarding funnels (new users and returning accounts), city join, deck decisions and retention from `onboarding:complete`.
 
