@@ -61,7 +61,7 @@ Add `backend/utilities/justGoAnalyticsEvents.js` with one pure function: an old-
 
 ### Ingest
 
-`POST /v1/events` runs the converter on every event before storing it. Installs on older versions keep sending `pivot_*` names until they update, and they are stored in the new format like everyone else. Nothing reads old names after this.
+`POST /v1/events` in Events-Backend's `routes/analyticsRoutes.js` runs the converter on every event before storing it, loading it from Meridian with `backend.require('utilities/justGoAnalyticsEvents')`. The owner bumps the Events-Backend pin in Meridian's `private-deps.json` after that change merges. Installs on older versions keep sending `pivot_*` names until they update, and they are stored in the new format like everyone else. Nothing reads old names after this.
 
 ### Readers
 
